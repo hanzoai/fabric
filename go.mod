@@ -1,6 +1,6 @@
 module hanzo.ai/fabric
 
-go 1.26.0
+go 1.27.1
 
 require (
 	github.com/go-openapi/runtime v0.29.2

@@ -6,6 +6,7 @@
 package fabric
 
 import (
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -13,6 +14,58 @@ import (
 	"path/filepath"
 	"strings"
 )
+
+// StrictPQCurves returns the post-quantum key exchange groups permitted on
+// every fabric TLS 1.3 connection. Pure ML-KEM-1024 (FIPS 203) is preferred;
+// X25519MLKEM768 is allowed for public PQ-capable endpoints. Classical-only
+// curves (X25519, P-256, P-384, P-521) are never offered or accepted.
+func StrictPQCurves() []tls.CurveID {
+	return []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
+}
+
+func isStrictPQCurve(c tls.CurveID) bool {
+	return c == tls.MLKEM1024 || c == tls.X25519MLKEM768
+}
+
+// NewPQTLSConfig returns a strict post-quantum TLS 1.3-only *tls.Config
+// trusting roots. TLS 1.2 and lower are disallowed, InsecureSkipVerify is
+// false, and only StrictPQCurves() are permitted.
+func NewPQTLSConfig(roots *x509.CertPool) *tls.Config {
+	return &tls.Config{
+		RootCAs:          roots,
+		MinVersion:       tls.VersionTLS13,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: StrictPQCurves(),
+	}
+}
+
+// EnforcePQTLS enforces strict post-quantum TLS 1.3-only policy on cfg in
+// place (allocating a new config when cfg is nil) and returns it:
+//   - MinVersion and MaxVersion are pinned to tls.VersionTLS13.
+//   - InsecureSkipVerify is forced to false.
+//   - CurvePreferences is restricted exclusively to PQ groups; if cfg already
+//     lists a non-empty subset of StrictPQCurves() (e.g. MLKEM1024-only), that
+//     filtered PQ subset is preserved; otherwise StrictPQCurves() is set.
+func EnforcePQTLS(cfg *tls.Config) *tls.Config {
+	if cfg == nil {
+		return NewPQTLSConfig(nil)
+	}
+	cfg.MinVersion = tls.VersionTLS13
+	cfg.MaxVersion = tls.VersionTLS13
+	cfg.InsecureSkipVerify = false
+	filtered := make([]tls.CurveID, 0, len(cfg.CurvePreferences))
+	for _, c := range cfg.CurvePreferences {
+		if isStrictPQCurve(c) {
+			filtered = append(filtered, c)
+		}
+	}
+	if len(filtered) > 0 {
+		cfg.CurvePreferences = filtered
+	} else {
+		cfg.CurvePreferences = StrictPQCurves()
+	}
+	return cfg
+}
 
 const (
 	// DefaultPQTLSPath is the canonical directory holding a workload's Pure-PQ

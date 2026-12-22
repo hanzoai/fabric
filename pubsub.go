@@ -110,12 +110,15 @@ func PreparePubSubURL(rawURL string, tlsCfg *tls.Config) (string, CustomDialer) 
 	if !usesZT {
 		return rawURL, nil
 	}
-	if tlsCfg != nil && tlsCfg.ServerName == "" && firstSvc != "" {
-		var cert tls.Certificate
-		if len(tlsCfg.Certificates) > 0 {
-			cert = tlsCfg.Certificates[0]
+	if tlsCfg != nil {
+		EnforcePQTLS(tlsCfg)
+		if tlsCfg.ServerName == "" && firstSvc != "" {
+			var cert tls.Certificate
+			if len(tlsCfg.Certificates) > 0 {
+				cert = tlsCfg.Certificates[0]
+			}
+			tlsCfg.ServerName = MeshServerName(firstSvc, cert)
 		}
-		tlsCfg.ServerName = MeshServerName(firstSvc, cert)
 	}
 	return strings.Join(out, ","), pubsubCustomDialer{dial: currentPubSubDial()}
 }

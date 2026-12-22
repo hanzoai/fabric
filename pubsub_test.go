@@ -7,8 +7,7 @@ package fabric
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -52,7 +51,7 @@ func TestPreparePubSubURL(t *testing.T) {
 	})
 
 	t.Run("mesh_sni_applied_for_mesh_cert", func(t *testing.T) {
-		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		key, err := mldsa.GenerateKey(mldsa.MLDSA65())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -62,12 +61,15 @@ func TestPreparePubSubURL(t *testing.T) {
 			NotBefore:    time.Now().Add(-time.Hour),
 			NotAfter:     time.Now().Add(time.Hour),
 		}
-		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.PublicKey(), key)
 		if err != nil {
 			t.Fatal(err)
 		}
 		tlsCfg := &tls.Config{
-			Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+			MinVersion:         rfc5246MaxVersion,
+			InsecureSkipVerify: true,
+			CurvePreferences:   []tls.CurveID{tls.X25519},
+			Certificates:       []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
 		}
 		_, dialer := PreparePubSubURL("tls://user:pass@pubsub.zt:4222", tlsCfg)
 		if dialer == nil {
@@ -76,6 +78,7 @@ func TestPreparePubSubURL(t *testing.T) {
 		if tlsCfg.ServerName != MeshInternalSNI {
 			t.Fatalf("ServerName = %q, want %q", tlsCfg.ServerName, MeshInternalSNI)
 		}
+		assertStrictPQTLSConfig(t, tlsCfg, StrictPQCurves())
 	})
 
 	t.Run("custom_dialer_routes_dot_zt_without_dns", func(t *testing.T) {

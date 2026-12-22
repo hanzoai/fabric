@@ -6,6 +6,7 @@ Canonical zero-trust (OpenZiti / `hanzozt`) fabric dialer for Hanzo Go services 
 
 - **Single lazily-authenticated process context (`Context()`):** Authenticates via OIDC stateless sessions (`edge-oidc`) before caching — failed pre-boot calls never poison the singleton.
 - **Bounded single-retry session recovery (`DialContext()`):** Atomic compare-and-reset on stale/expired sessions (`invalid session` / `UNAUTHORIZED`), safe under concurrent dial storms.
+- **Strict PQ-only TLS 1.3 (`NewPQTLSConfig()`, `EnforcePQTLS()`):** Every fabric TLS client config pins `MinVersion == MaxVersion == tls.VersionTLS13`, disables `InsecureSkipVerify`, and restricts key exchange to `[tls.MLKEM1024, tls.X25519MLKEM768]` (zero TLS 1.2 or classical-only curves).
 - **Dual-trust root CA pool (`SystemCertPool()`):** Always trusts BOTH OS public root CAs (Google Trust Services, Mozilla, Let's Encrypt — even when `SSL_CERT_DIR` / `SSL_CERT_FILE` points at a custom directory) AND optional Hanzo Pure-PQ mesh CAs (`HANZO_PQ_TLS_CA`, `HANZO_ZAP_TLS_CA`, `/etc/ssl/hanzo-pq-ca`, `/etc/hanzo/pq-zap-tls/ca.crt`).
 - **Zero-DNS URL & transport helpers:** `ServiceName`, `NormalizeURL`, `ParseLogicalService`, `HTTPClient`, `HTTPTransport`, `PreparePubSubURL` (NATS/PubSub `CustomDialer` compatible with zero `nats.go` dependency).
 

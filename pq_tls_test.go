@@ -6,15 +6,20 @@
 package fabric
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -30,7 +35,7 @@ func writeBundle(t *testing.T, dir string, names ...string) {
 
 func makeSelfSignedCA(t *testing.T, cn string) (*x509.Certificate, []byte) {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +48,7 @@ func makeSelfSignedCA(t *testing.T, cn string) (*x509.Certificate, []byte) {
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.PublicKey(), key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,6 +57,60 @@ func makeSelfSignedCA(t *testing.T, cn string) (*x509.Certificate, []byte) {
 		t.Fatal(err)
 	}
 	return cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func makeLoopbackMLDSACert(t *testing.T) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: "127.0.0.1"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:              []string{"localhost"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.PublicKey(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+	return tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  key,
+		Leaf:        leaf,
+	}, pool
+}
+
+func assertStrictPQTLSConfig(t *testing.T, cfg *tls.Config, wantCurves []tls.CurveID) {
+	t.Helper()
+	if cfg == nil {
+		t.Fatal("expected non-nil *tls.Config")
+	}
+	if cfg.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("MinVersion = 0x%x, want 0x%x (TLS 1.3)", cfg.MinVersion, tls.VersionTLS13)
+	}
+	if cfg.MaxVersion != tls.VersionTLS13 {
+		t.Fatalf("MaxVersion = 0x%x, want 0x%x (TLS 1.3)", cfg.MaxVersion, tls.VersionTLS13)
+	}
+	if cfg.InsecureSkipVerify {
+		t.Fatal("InsecureSkipVerify must be false")
+	}
+	if !slices.Equal(cfg.CurvePreferences, wantCurves) {
+		t.Fatalf("CurvePreferences = %v, want %v", cfg.CurvePreferences, wantCurves)
+	}
 }
 
 func TestSystemCertPool_DualTrustPublicAndPQCAsEvenWithSSLCertDirOverride(t *testing.T) {
@@ -202,5 +261,204 @@ func TestResolvePQTLSFiles_PartialKeypairFailsClosed(t *testing.T) {
 	t.Setenv(envHanzoZAPTLSCert, "/only/cert.crt")
 	if _, err := ResolvePQTLSFiles(PQTLSFiles{}); err == nil {
 		t.Fatal("explicit cert without key must fail closed")
+	}
+}
+
+// rfc5246MaxVersion is the wire version for TLS 1.2 (RFC 5246), used solely
+// to verify that fabric rejects legacy TLS 1.2 servers.
+const rfc5246MaxVersion uint16 = 0x0303
+
+func TestNewAndEnforcePQTLSConfig(t *testing.T) {
+	wantDefault := []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
+
+	assertStrictPQTLSConfig(t, NewPQTLSConfig(nil), wantDefault)
+	assertStrictPQTLSConfig(t, EnforcePQTLS(nil), wantDefault)
+
+	downgraded := &tls.Config{
+		MinVersion:         rfc5246MaxVersion,
+		MaxVersion:         rfc5246MaxVersion,
+		InsecureSkipVerify: true,
+		CurvePreferences:   []tls.CurveID{tls.X25519, tls.CurveP256},
+		ServerName:         "zt-api.hanzo.ai",
+	}
+	EnforcePQTLS(downgraded)
+	assertStrictPQTLSConfig(t, downgraded, wantDefault)
+	if downgraded.ServerName != "zt-api.hanzo.ai" {
+		t.Fatalf("ServerName lost: got %q", downgraded.ServerName)
+	}
+
+	purePQ := &tls.Config{
+		MinVersion:       rfc5246MaxVersion,
+		CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.CurveP256},
+	}
+	EnforcePQTLS(purePQ)
+	assertStrictPQTLSConfig(t, purePQ, []tls.CurveID{tls.MLKEM1024})
+}
+
+func startTLSServer(t *testing.T, serverCfg *tls.Config, handler http.Handler) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(handler)
+	srv.TLS = serverCfg
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestPQTLS13_HandshakeEnforcement(t *testing.T) {
+	cert, roots := makeLoopbackMLDSACert(t)
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	t.Run("pure_pq_mlkem1024_succeeds", func(t *testing.T) {
+		srv := startTLSServer(t, &tls.Config{
+			Certificates:     []tls.Certificate{cert},
+			MinVersion:       tls.VersionTLS13,
+			MaxVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.MLKEM1024},
+		}, okHandler)
+		tr := HTTPTransport(&http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}})
+		resp, err := (&http.Client{Transport: tr}).Get(srv.URL)
+		if err != nil {
+			t.Fatalf("Pure-PQ MLKEM1024 TLS 1.3 handshake failed: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 || resp.TLS.CurveID != tls.MLKEM1024 {
+			t.Fatalf("got TLS version=0x%x curve=%v, want TLS 1.3 + MLKEM1024", resp.TLS.Version, resp.TLS.CurveID)
+		}
+	})
+
+	t.Run("hybrid_pq_x25519mlkem768_succeeds", func(t *testing.T) {
+		srv := startTLSServer(t, &tls.Config{
+			Certificates:     []tls.Certificate{cert},
+			MinVersion:       tls.VersionTLS13,
+			MaxVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+		}, okHandler)
+		tr := HTTPTransport(&http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}})
+		resp, err := (&http.Client{Transport: tr}).Get(srv.URL)
+		if err != nil {
+			t.Fatalf("X25519MLKEM768 TLS 1.3 handshake failed: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 || resp.TLS.CurveID != tls.X25519MLKEM768 {
+			t.Fatalf("got TLS version=0x%x curve=%v, want TLS 1.3 + X25519MLKEM768", resp.TLS.Version, resp.TLS.CurveID)
+		}
+	})
+
+	rejectCases := []struct {
+		name string
+		cfg  *tls.Config
+	}{
+		{
+			name: "tls12_rejected",
+			cfg: &tls.Config{
+				Certificates: []tls.Certificate{cert},
+				MinVersion:   rfc5246MaxVersion,
+				MaxVersion:   rfc5246MaxVersion,
+			},
+		},
+		{
+			name: "classical_x25519_rejected",
+			cfg: &tls.Config{
+				Certificates:     []tls.Certificate{cert},
+				MinVersion:       tls.VersionTLS13,
+				MaxVersion:       tls.VersionTLS13,
+				CurvePreferences: []tls.CurveID{tls.X25519},
+			},
+		},
+		{
+			name: "classical_p256_rejected",
+			cfg: &tls.Config{
+				Certificates:     []tls.Certificate{cert},
+				MinVersion:       tls.VersionTLS13,
+				MaxVersion:       tls.VersionTLS13,
+				CurvePreferences: []tls.CurveID{tls.CurveP256},
+			},
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := startTLSServer(t, tc.cfg, okHandler)
+
+			// 1. Direct NewPQTLSConfig client fails closed.
+			tr := &http.Transport{TLSClientConfig: NewPQTLSConfig(roots)}
+			if resp, err := (&http.Client{Transport: tr}).Get(srv.URL); err == nil {
+				_ = resp.Body.Close()
+				t.Fatalf("NewPQTLSConfig must fail closed for %s (got version=0x%x curve=%v)", tc.name, resp.TLS.Version, resp.TLS.CurveID)
+			}
+
+			// 2. HTTPTransport hardens even a caller base transport attempting TLS 1.2 / classical curves.
+			base := &http.Transport{
+				TLSClientConfig: &tls.Config{
+					RootCAs:            roots,
+					MinVersion:         rfc5246MaxVersion,
+					InsecureSkipVerify: true,
+					CurvePreferences:   []tls.CurveID{tls.X25519, tls.CurveP256},
+				},
+			}
+			hardened := HTTPTransport(base)
+			assertStrictPQTLSConfig(t, hardened.TLSClientConfig, StrictPQCurves())
+			if !base.TLSClientConfig.InsecureSkipVerify || base.TLSClientConfig.MinVersion != rfc5246MaxVersion {
+				t.Fatal("HTTPTransport must not mutate caller's base transport")
+			}
+			if resp, err := (&http.Client{Transport: hardened}).Get(srv.URL); err == nil {
+				_ = resp.Body.Close()
+				t.Fatalf("HTTPTransport must fail closed for %s", tc.name)
+			}
+
+			// 3. DefaultTokenSource fails closed against non-PQ / TLS 1.2 IAM endpoints.
+			t.Setenv("IAM_CLIENT_ID", "hanzo-fabric-test")
+			t.Setenv("IAM_CLIENT_SECRET", "sec-pq-test")
+			t.Setenv("IAM_URL", srv.URL)
+			t.Setenv("IAM_TOKEN_URL", "")
+			src := DefaultTokenSource(roots)
+			if _, err := src.Token(); err == nil {
+				t.Fatalf("DefaultTokenSource must fail closed for %s", tc.name)
+			}
+
+			// 4. Open fails closed against non-PQ / TLS 1.2 ZT controllers.
+			if _, err := Open(srv.URL, src, roots); err == nil {
+				t.Fatalf("Open must fail closed for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestDefaultTokenSource_SucceedsOverPurePQTLS13(t *testing.T) {
+	cert, roots := makeLoopbackMLDSACert(t)
+	var negotiated tls.ConnectionState
+	srv := startTLSServer(t, &tls.Config{
+		Certificates:     []tls.Certificate{cert},
+		MinVersion:       tls.VersionTLS13,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.MLKEM1024},
+	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			negotiated = *r.TLS
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "tok-pure-pq-tls13",
+			"token_type":   "Bearer",
+			"expires_in":   3600,
+		})
+	}))
+
+	t.Setenv("IAM_CLIENT_ID", "hanzo-fabric-pq")
+	t.Setenv("IAM_CLIENT_SECRET", "sec-pq")
+	t.Setenv("IAM_URL", srv.URL)
+	t.Setenv("IAM_TOKEN_URL", "")
+
+	tok, err := DefaultTokenSource(roots).Token()
+	if err != nil {
+		t.Fatalf("DefaultTokenSource over Pure-PQ TLS 1.3 failed: %v", err)
+	}
+	if tok.AccessToken != "tok-pure-pq-tls13" {
+		t.Fatalf("AccessToken = %q, want tok-pure-pq-tls13", tok.AccessToken)
+	}
+	if negotiated.Version != tls.VersionTLS13 || negotiated.CurveID != tls.MLKEM1024 {
+		t.Fatalf("server negotiated version=0x%x curve=%v, want TLS 1.3 + MLKEM1024", negotiated.Version, negotiated.CurveID)
 	}
 }

@@ -271,10 +271,7 @@ func DefaultTokenSource(roots *x509.CertPool) oauth2.TokenSource {
 				Timeout:   10 * time.Second,
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
-			TLSClientConfig: &tls.Config{
-				RootCAs:    roots,
-				MinVersion: tls.VersionTLS12,
-			},
+			TLSClientConfig:     NewPQTLSConfig(roots),
 			ForceAttemptHTTP2:   true,
 			MaxIdleConns:        16,
 			IdleConnTimeout:     60 * time.Second,
@@ -422,7 +419,7 @@ func Open(base string, src oauth2.TokenSource, roots *x509.CertPool) (sdkzt.Cont
 			return nil, fmt.Errorf("read the system roots: %w", err)
 		}
 	}
-	cas, err := rest_util.GetControllerWellKnownCasWithTlsConfig(base, &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12})
+	cas, err := rest_util.GetControllerWellKnownCasWithTlsConfig(base, NewPQTLSConfig(roots))
 	if err != nil {
 		return nil, fmt.Errorf("read the fabric CAs from %s: %w", base, err)
 	}
@@ -441,6 +438,22 @@ func Open(base string, src oauth2.TokenSource, roots *x509.CertPool) (sdkzt.Cont
 	// controller advertises edge-oidc (zt >= 1.7), keep OIDC mode enabled so
 	// service sessions are stateless signed JWTs (z_leg=false).
 	ctrl.SetUseOidc(ctrl.API.ControllerSupportsOidc())
+	// Enforce strict PQ TLS 1.3 on the controller transport after initial
+	// version discovery completes (avoiding data races with NewContext's async
+	// version probe) and drop any pre-existing idle connections.
+	if ctrl.TlsAwareTransport != nil {
+		var tlsCfg *tls.Config
+		if prev := ctrl.TlsAwareTransport.GetTlsClientConfig(); prev != nil {
+			tlsCfg = EnforcePQTLS(prev.Clone())
+		} else {
+			tlsCfg = NewPQTLSConfig(pool)
+		}
+		if tlsCfg.RootCAs == nil {
+			tlsCfg.RootCAs = pool
+		}
+		ctrl.TlsAwareTransport.SetTlsClientConfig(tlsCfg)
+		ctrl.TlsAwareTransport.CloseIdleConnections()
+	}
 	return ztx, nil
 }
 
@@ -544,6 +557,7 @@ func cloneDefaultTransport() *http.Transport {
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
+		TLSClientConfig:       NewPQTLSConfig(nil),
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
 		IdleConnTimeout:       90 * time.Second,
@@ -554,7 +568,8 @@ func cloneDefaultTransport() *http.Transport {
 
 // HTTPTransport returns an *http.Transport cloned from base (or the default
 // transport) whose DialContext routes *.zt and zt://<service> over the OpenZiti
-// fabric while all non-ZT hosts continue dialing through base.
+// fabric while all non-ZT hosts continue dialing through base. Its TLS client
+// config always enforces strict PQ-only TLS 1.3.
 func HTTPTransport(base *http.Transport) *http.Transport {
 	var tr *http.Transport
 	if base != nil {
@@ -562,6 +577,7 @@ func HTTPTransport(base *http.Transport) *http.Transport {
 	} else {
 		tr = cloneDefaultTransport()
 	}
+	tr.TLSClientConfig = EnforcePQTLS(tr.TLSClientConfig)
 	fallback := tr.DialContext
 	if fallback == nil {
 		d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
