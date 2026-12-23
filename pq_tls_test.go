@@ -273,6 +273,7 @@ func TestNewAndEnforcePQTLSConfig(t *testing.T) {
 
 	assertStrictPQTLSConfig(t, NewPQTLSConfig(nil), wantDefault)
 	assertStrictPQTLSConfig(t, EnforcePQTLS(nil), wantDefault)
+	assertStrictPQTLSConfig(t, NewPurePQTLSConfig(nil), PurePQCurves())
 
 	downgraded := &tls.Config{
 		MinVersion:         rfc5246MaxVersion,
@@ -326,9 +327,19 @@ func TestPQTLS13_HandshakeEnforcement(t *testing.T) {
 		if resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 || resp.TLS.CurveID != tls.MLKEM1024 {
 			t.Fatalf("got TLS version=0x%x curve=%v, want TLS 1.3 + MLKEM1024", resp.TLS.Version, resp.TLS.CurveID)
 		}
+
+		pureTr := &http.Transport{TLSClientConfig: NewPurePQTLSConfig(roots)}
+		pureResp, err := (&http.Client{Transport: pureTr}).Get(srv.URL)
+		if err != nil {
+			t.Fatalf("NewPurePQTLSConfig MLKEM1024 TLS 1.3 handshake failed: %v", err)
+		}
+		_ = pureResp.Body.Close()
+		if pureResp.TLS == nil || pureResp.TLS.Version != tls.VersionTLS13 || pureResp.TLS.CurveID != tls.MLKEM1024 {
+			t.Fatalf("got TLS version=0x%x curve=%v, want TLS 1.3 + MLKEM1024", pureResp.TLS.Version, pureResp.TLS.CurveID)
+		}
 	})
 
-	t.Run("hybrid_pq_x25519mlkem768_succeeds", func(t *testing.T) {
+	t.Run("hybrid_pq_x25519mlkem768_external_allowed_pure_rejected", func(t *testing.T) {
 		srv := startTLSServer(t, &tls.Config{
 			Certificates:     []tls.Certificate{cert},
 			MinVersion:       tls.VersionTLS13,
@@ -343,6 +354,12 @@ func TestPQTLS13_HandshakeEnforcement(t *testing.T) {
 		_ = resp.Body.Close()
 		if resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 || resp.TLS.CurveID != tls.X25519MLKEM768 {
 			t.Fatalf("got TLS version=0x%x curve=%v, want TLS 1.3 + X25519MLKEM768", resp.TLS.Version, resp.TLS.CurveID)
+		}
+
+		pureTr := &http.Transport{TLSClientConfig: NewPurePQTLSConfig(roots)}
+		if pureResp, err := (&http.Client{Transport: pureTr}).Get(srv.URL); err == nil {
+			_ = pureResp.Body.Close()
+			t.Fatalf("NewPurePQTLSConfig must reject hybrid X25519MLKEM768 (got version=0x%x curve=%v)", pureResp.TLS.Version, pureResp.TLS.CurveID)
 		}
 	})
 

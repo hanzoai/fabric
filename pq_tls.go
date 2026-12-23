@@ -15,9 +15,17 @@ import (
 	"strings"
 )
 
+// PurePQCurves returns the pure post-quantum key exchange group permitted on
+// all Hanzo-to-Hanzo TLS 1.3 connections: ML-KEM-1024 (FIPS 203) only, with
+// zero hybrid or classical fallback.
+func PurePQCurves() []tls.CurveID {
+	return []tls.CurveID{tls.MLKEM1024}
+}
+
 // StrictPQCurves returns the post-quantum key exchange groups permitted on
-// every fabric TLS 1.3 connection. Pure ML-KEM-1024 (FIPS 203) is preferred;
-// X25519MLKEM768 is allowed for public PQ-capable endpoints. Classical-only
+// external Cloudflare-fronted HTTPS endpoints (e.g. zt-api.hanzo.ai, hanzo.id).
+// Pure ML-KEM-1024 (FIPS 203) is preferred; X25519MLKEM768 is permitted strictly
+// at external edges that do not yet accept pure ML-KEM-1024. Classical-only
 // curves (X25519, P-256, P-384, P-521) are never offered or accepted.
 func StrictPQCurves() []tls.CurveID {
 	return []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
@@ -27,9 +35,23 @@ func isStrictPQCurve(c tls.CurveID) bool {
 	return c == tls.MLKEM1024 || c == tls.X25519MLKEM768
 }
 
+// NewPurePQTLSConfig returns a pure ML-KEM-1024 TLS 1.3-only *tls.Config
+// trusting roots for Hanzo-to-Hanzo mesh connections. TLS 1.2 and lower,
+// hybrid X25519MLKEM768, and classical curves are all rejected, and
+// InsecureSkipVerify is false.
+func NewPurePQTLSConfig(roots *x509.CertPool) *tls.Config {
+	return &tls.Config{
+		RootCAs:          roots,
+		MinVersion:       tls.VersionTLS13,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: PurePQCurves(),
+	}
+}
+
 // NewPQTLSConfig returns a strict post-quantum TLS 1.3-only *tls.Config
-// trusting roots. TLS 1.2 and lower are disallowed, InsecureSkipVerify is
-// false, and only StrictPQCurves() are permitted.
+// trusting roots for external Cloudflare-fronted HTTPS endpoints. TLS 1.2 and
+// lower are disallowed, InsecureSkipVerify is false, and only StrictPQCurves()
+// are permitted.
 func NewPQTLSConfig(roots *x509.CertPool) *tls.Config {
 	return &tls.Config{
 		RootCAs:          roots,
