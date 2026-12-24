@@ -251,6 +251,7 @@ type fakeZTX struct {
 	id         int
 	authErr    error
 	dialErr    error
+	onDial     func() error
 	authCalls  atomic.Int32
 	dialCalls  atomic.Int32
 	closeCalls atomic.Int32
@@ -264,6 +265,11 @@ func (f *fakeZTX) Authenticate() error {
 
 func (f *fakeZTX) Dial(string) (edge.Conn, error) {
 	f.dialCalls.Add(1)
+	if f.onDial != nil {
+		if err := f.onDial(); err != nil {
+			return nil, err
+		}
+	}
 	if f.dialErr != nil {
 		return nil, f.dialErr
 	}

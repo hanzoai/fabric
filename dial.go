@@ -49,6 +49,10 @@ const DefaultIAMURL = "https://hanzo.id"
 // DefaultTimeout bounds HTTPClient requests when timeout <= 0.
 const DefaultTimeout = 30 * time.Second
 
+// defaultDialTimeout bounds a dial whose context has no deadline. It is the
+// SDK's own default.
+const defaultDialTimeout = 5 * time.Second
+
 // IsHost reports whether host addresses the Hanzo Zero Trust namespace.
 func IsHost(host string) bool {
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
@@ -304,11 +308,13 @@ func SetOpenerForTest(fn func() (sdkzt.Context, error)) func() {
 	state.ztx = nil
 	state.openFn = fn
 	state.Unlock()
+	gates.Clear()
 	return func() {
 		state.Lock()
 		state.ztx = prevZtx
 		state.openFn = prevOpen
 		state.Unlock()
+		gates.Clear()
 	}
 }
 
@@ -339,7 +345,7 @@ func openDefaultContext() (sdkzt.Context, error) {
 		src = DefaultTokenSource(roots)
 	}
 	if src == nil {
-		return nil, fmt.Errorf("dialing a %s service requires IAM identity (IAM_CLIENT_ID, IAM_CLIENT_SECRET)", Suffix)
+		return nil, fmt.Errorf("dialing a %s service %w", Suffix, errNoIdentity)
 	}
 	base := strings.TrimRight(strings.TrimSpace(os.Getenv("ZT_CONTROLLER_URL")), "/")
 	if base == "" {
@@ -477,7 +483,7 @@ func dialWithContext(ctx context.Context, ztx sdkzt.Context, name string) (net.C
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	timeout := 5 * time.Second // the SDK's own default for Dial
+	timeout := defaultDialTimeout
 	if deadline, ok := ctx.Deadline(); ok {
 		if timeout = time.Until(deadline); timeout <= 0 {
 			return nil, context.DeadlineExceeded
@@ -491,7 +497,8 @@ func dialWithContext(ctx context.Context, ztx sdkzt.Context, name string) (net.C
 // DialContext dials a logical hanzozt service name (e.g. "mpc", "s3.zt") over
 // the fabric, honoring ctx deadlines. If the dial fails with an invalid/expired
 // session error, it resets the stale singleton context (only if unchanged),
-// re-authenticates, and retries once.
+// re-authenticates, and retries once. While the controller does not answer,
+// the dials to a service take turns; see gate.
 func DialContext(ctx context.Context, service string) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -500,9 +507,29 @@ func DialContext(ctx context.Context, service string) (net.Conn, error) {
 	if name == "" {
 		return nil, fmt.Errorf("fabric: empty service name")
 	}
+	waiting := ctx
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		waiting, cancel = context.WithTimeout(ctx, defaultDialTimeout)
+		defer cancel()
+	}
+	g := gateFor(name)
+	for {
+		if err := g.enter(waiting); err != nil {
+			return nil, err
+		}
+		conn, err := dialOnce(ctx, name)
+		g.leave(err)
+		if !controllerFailed(err) || waiting.Err() != nil {
+			return conn, err
+		}
+	}
+}
+
+func dialOnce(ctx context.Context, name string) (net.Conn, error) {
 	ztx, err := Context()
 	if err != nil {
-		return nil, err
+		return nil, contextError{err}
 	}
 	conn, err := dialWithContext(ctx, ztx, name)
 	if err == nil || !IsInvalidSessionErr(err) {
@@ -514,7 +541,7 @@ func DialContext(ctx context.Context, service string) (net.Conn, error) {
 	}
 	fresh, err := Context()
 	if err != nil {
-		return nil, err
+		return nil, contextError{err}
 	}
 	return dialWithContext(ctx, fresh, name)
 }
