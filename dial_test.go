@@ -254,6 +254,7 @@ type fakeZTX struct {
 	authCalls  atomic.Int32
 	dialCalls  atomic.Int32
 	closeCalls atomic.Int32
+	options    atomic.Pointer[sdkzt.DialOptions]
 }
 
 func (f *fakeZTX) Authenticate() error {
@@ -269,12 +270,41 @@ func (f *fakeZTX) Dial(string) (edge.Conn, error) {
 	return newFakeEdgeConn(), nil
 }
 
-func (f *fakeZTX) DialWithOptions(serviceName string, _ *sdkzt.DialOptions) (edge.Conn, error) {
+func (f *fakeZTX) DialWithOptions(serviceName string, options *sdkzt.DialOptions) (edge.Conn, error) {
+	f.options.Store(options)
 	return f.Dial(serviceName)
 }
 
 func (f *fakeZTX) Close() {
 	f.closeCalls.Add(1)
+}
+
+func TestDialUsesFlowControl(t *testing.T) {
+	limited, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	for name, tc := range map[string]struct {
+		ctx      context.Context
+		min, max time.Duration
+	}{
+		"with a deadline":    {limited, 50 * time.Second, time.Minute},
+		"without a deadline": {context.Background(), 5 * time.Second, 5 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ztx := &fakeZTX{}
+			conn, err := dialWithContext(tc.ctx, ztx, "ingress")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			got := ztx.options.Load()
+			if got == nil || got.SdkFlowControl == nil || !*got.SdkFlowControl {
+				t.Fatalf("dialed without flow control: %+v", got)
+			}
+			if got.ConnectTimeout < tc.min || got.ConnectTimeout > tc.max {
+				t.Fatalf("connect timeout %v, want %v to %v", got.ConnectTimeout, tc.min, tc.max)
+			}
+		})
+	}
 }
 
 func TestIsInvalidSessionErr(t *testing.T) {

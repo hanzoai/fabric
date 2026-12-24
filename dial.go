@@ -477,14 +477,15 @@ func dialWithContext(ctx context.Context, ztx sdkzt.Context, name string) (net.C
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	timeout := 5 * time.Second // the SDK's own default for Dial
 	if deadline, ok := ctx.Deadline(); ok {
-		timeout := time.Until(deadline)
-		if timeout <= 0 {
+		if timeout = time.Until(deadline); timeout <= 0 {
 			return nil, context.DeadlineExceeded
 		}
-		return ztx.DialWithOptions(name, &sdkzt.DialOptions{ConnectTimeout: timeout})
 	}
-	return ztx.Dial(name)
+	// Each dial has its own flow control.
+	flowControl := true
+	return ztx.DialWithOptions(name, &sdkzt.DialOptions{ConnectTimeout: timeout, SdkFlowControl: &flowControl})
 }
 
 // DialContext dials a logical hanzozt service name (e.g. "mpc", "s3.zt") over
