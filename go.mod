@@ -6,7 +6,7 @@ require (
 	github.com/go-openapi/runtime v0.29.2
 	github.com/go-openapi/strfmt v0.26.1
 	github.com/hanzozt/edge-api v0.27.7
-	github.com/hanzozt/sdk-golang v1.6.1
+	github.com/hanzozt/sdk-golang v1.6.4
 	golang.org/x/oauth2 v0.37.0
 )
 

@@ -223,8 +223,8 @@ github.com/hanzozt/identity v1.0.129 h1:SeiWovNeATuh2rMx4NerBYz8aCsuhrbGEsi9AR+q
 github.com/hanzozt/identity v1.0.129/go.mod h1:i8v/ii6w9jGaaDOkv3SHqY/6yMux+Z5h5iAAyhu0ZtA=
 github.com/hanzozt/metrics v1.4.6 h1:DqXq1wor5Gi5KXx1yI1oB8oeDcNuX8IqqyD9lwphDZI=
 github.com/hanzozt/metrics v1.4.6/go.mod h1:vKiVUpb5wCmBUc+JpMLwl6p58QzWbrM3BZc3io3ULLM=
-github.com/hanzozt/sdk-golang v1.6.1 h1:vB+cNbGL/vPNGHHBoWMyeGg2jYx9J6NUOnukRAN46Tk=
-github.com/hanzozt/sdk-golang v1.6.1/go.mod h1:C5NzxvPCDItb6dH4FyHzS/opCugd5gXNftXJHodXDtI=
+github.com/hanzozt/sdk-golang v1.6.4 h1:ref8U6j5EzfWv3NTkGmBEYaGFeptQweAjezk+zF5MZY=
+github.com/hanzozt/sdk-golang v1.6.4/go.mod h1:3iJUxVxB8u/oCzlSC08sQ1hkf/0EaUhHzP44BD3QYgE=
 github.com/hanzozt/secretstream v0.1.51 h1:pnBqlC7q2AEqyC313XI8aOoBpZ9lBAPvS7s0toOZ+Cc=
 github.com/hanzozt/secretstream v0.1.51/go.mod h1:Qj6YLUFvkqeXdSsbUQL2gFD1I35yolrxRGK6sSEGbp4=
 github.com/hanzozt/transport/v2 v2.0.216 h1:C3NCBPGVEUTUcUjuEacabb3nla6XwkWG8jhWu0v82dg=
