@@ -104,8 +104,8 @@ func TestPreparePubSubURL(t *testing.T) {
 		mu.Lock()
 		got := append([]string(nil), dialed...)
 		mu.Unlock()
-		if len(got) != 1 || got[0] != "pubsub.zt" {
-			t.Fatalf("dialed = %v, want [pubsub.zt]", got)
+		if len(got) != 1 || got[0] != "pubsub.zt:4222" {
+			t.Fatalf("dialed = %v, want [pubsub.zt:4222]", got)
 		}
 	})
 

@@ -258,6 +258,7 @@ type fakeZTX struct {
 	dialCalls  atomic.Int32
 	closeCalls atomic.Int32
 	options    atomic.Pointer[sdkzt.DialOptions]
+	service    atomic.Value
 }
 
 func (f *fakeZTX) Authenticate() error {
@@ -282,12 +283,72 @@ func (f *fakeZTX) Dial(string) (edge.Conn, error) {
 }
 
 func (f *fakeZTX) DialWithOptions(serviceName string, options *sdkzt.DialOptions) (edge.Conn, error) {
+	f.service.Store(serviceName)
 	f.options.Store(options)
 	return f.Dial(serviceName)
 }
 
 func (f *fakeZTX) Close() {
 	f.closeCalls.Add(1)
+}
+
+func TestDialDestinationPort(t *testing.T) {
+	ztx := &fakeZTX{}
+	t.Cleanup(SetOpenerForTest(func() (sdkzt.Context, error) { return ztx, nil }))
+	fallback := errors.New("outside the fabric")
+	tr := HTTPTransport(&http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return nil, fallback
+	}})
+	for _, tc := range []struct {
+		dial func(context.Context, string, string) (net.Conn, error)
+		addr string
+		want string
+	}{
+		{DialAddr, "egress", ""},
+		{DialAddr, "egress.zt:0", ""},
+		{DialAddr, "egress.zt:9653", `{"dst_port":"9653"}`},
+		{tr.DialContext, "EGRESS.zt:09801", `{"dst_port":"9801"}`},
+		{tr.DialContext, "[egress.zt]:65535", `{"dst_port":"65535"}`},
+	} {
+		conn, err := tc.dial(t.Context(), "tcp", tc.addr)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.addr, err)
+		}
+		_ = conn.Close()
+		if name, data := ztx.service.Load(), ztx.options.Load().AppData; name != "egress" || string(data) != tc.want {
+			t.Fatalf("%s: service %v, app data %q, want egress and %q", tc.addr, name, data, tc.want)
+		}
+	}
+
+	_, bus := PreparePubSubURL("tls://pubsub.zt:4222", nil)
+	if bus == nil {
+		t.Fatal("missing fabric PubSub dialer")
+	}
+	calls := ztx.dialCalls.Load()
+	for _, addr := range []string{
+		"egress.zt:", "egress.zt:tcp", "egress.zt:-1", "egress.zt:65536", "egress.zt:1:2",
+		"[egress.zt]:1:2", "[egress.zt:1", "egress.zt]:1", "[egress.zt:1]:2", "[egress.zt]:abc",
+	} {
+		_, rawErr := DialAddr(t.Context(), "tcp", addr)
+		_, httpErr := tr.DialContext(t.Context(), "tcp", addr)
+		// An invalid network makes accidental direct dialing fail without I/O.
+		_, busErr := bus.Dial("invalid-network", addr)
+		if !errors.Is(rawErr, errServiceAddress) || !errors.Is(httpErr, errServiceAddress) || !errors.Is(busErr, errServiceAddress) {
+			t.Fatalf("malformed %q: raw %v, HTTP %v, PubSub %v", addr, rawErr, httpErr, busErr)
+		}
+	}
+	for _, addr := range []string{"example.org:443", "::1", "[2001:db8::1]:443", "[fe80::1%vpn.zt]:4222"} {
+		if _, err := tr.DialContext(t.Context(), "tcp", addr); !errors.Is(err, fallback) {
+			t.Fatalf("non-fabric %q missed original transport: %v", addr, err)
+		}
+		var unknown net.UnknownNetworkError
+		if _, err := bus.Dial("invalid-network", addr); !errors.As(err, &unknown) {
+			t.Fatalf("non-fabric %q missed PubSub fallback: %v", addr, err)
+		}
+	}
+	if ztx.dialCalls.Load() != calls {
+		t.Fatal("invalid or direct address reached fabric")
+	}
 }
 
 func TestDialUsesFlowControl(t *testing.T) {
@@ -302,7 +363,7 @@ func TestDialUsesFlowControl(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			ztx := &fakeZTX{}
-			conn, err := dialWithContext(tc.ctx, ztx, "ingress")
+			conn, err := dialWithContext(tc.ctx, ztx, "ingress", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -511,11 +572,16 @@ func TestDialContextRecoversFromInvalidSessionOnce(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, err := DialContext(ctx, "pubsub.zt")
+	conn, err := DialContext(ctx, "pubsub.zt:4222")
 	if err != nil {
 		t.Fatalf("DialContext did not recover from invalid session: %v", err)
 	}
 	_ = conn.Close()
+	for _, ztx := range []*fakeZTX{stale, fresh} {
+		if ztx.service.Load() != "pubsub" || string(ztx.options.Load().AppData) != `{"dst_port":"4222"}` {
+			t.Fatalf("session %d lost the pubsub target", ztx.id)
+		}
+	}
 
 	if opens.Load() != 2 || stale.closeCalls.Load() != 1 || fresh.authCalls.Load() != 1 || fresh.dialCalls.Load() != 1 {
 		t.Fatalf("opens=%d staleClose=%d freshAuth=%d freshDial=%d",

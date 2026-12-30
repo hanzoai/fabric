@@ -18,8 +18,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	neturl "net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -57,7 +59,7 @@ const defaultDialTimeout = 5 * time.Second
 // IsHost reports whether host addresses the Hanzo Zero Trust namespace.
 func IsHost(host string) bool {
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	return len(h) > len(Suffix) && strings.HasSuffix(h, Suffix)
+	return len(h) > len(Suffix) && strings.HasSuffix(h, Suffix) && !strings.Contains(h, ":")
 }
 
 // MeshServerName selects the TLS SNI/verification hostname for a dial target
@@ -553,7 +555,7 @@ func (b *bearer) AuthenticateRequest(r runtime.ClientRequest, reg strfmt.Registr
 	return r.SetHeaderParam("Authorization", "Bearer "+t.AccessToken)
 }
 
-func dialWithContext(ctx context.Context, ztx sdkzt.Context, name string) (net.Conn, error) {
+func dialWithContext(ctx context.Context, ztx sdkzt.Context, name string, appData []byte) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -565,10 +567,41 @@ func dialWithContext(ctx context.Context, ztx sdkzt.Context, name string) (net.C
 	}
 	// Each dial has its own flow control.
 	flowControl := true
-	return ztx.DialWithOptions(name, &sdkzt.DialOptions{ConnectTimeout: timeout, SdkFlowControl: &flowControl})
+	return ztx.DialWithOptions(name, &sdkzt.DialOptions{
+		ConnectTimeout: timeout,
+		SdkFlowControl: &flowControl,
+		AppData:        appData,
+	})
 }
 
-// DialContext dials a logical hanzozt service name (e.g. "mpc", "s3.zt") over
+var errServiceAddress = errors.New("fabric: invalid service address")
+
+// Reject malformed host:port pairs before deciding whether to use DNS.
+// SplitHostPort also accepts bracketed hostnames containing extra colons.
+func serviceAddress(addr string) (host, port string, err error) {
+	addr = strings.TrimSpace(addr)
+	if !strings.ContainsAny(addr, ":[]") {
+		return addr, "", nil
+	}
+	host, port, err = net.SplitHostPort(addr)
+	if err != nil {
+		if ip, parseErr := netip.ParseAddr(addr); parseErr == nil && ip.Is6() {
+			return addr, "", nil
+		}
+		return "", "", errServiceAddress
+	}
+	if port == "" {
+		return "", "", errServiceAddress
+	}
+	if strings.Contains(host, ":") {
+		if _, err := netip.ParseAddr(host); err != nil {
+			return "", "", errServiceAddress
+		}
+	}
+	return host, port, nil
+}
+
+// DialContext dials a hanzozt service (e.g. "mpc", "s3.zt:18901") over
 // the fabric, honoring ctx deadlines. If the dial fails with an invalid/expired
 // session error, it resets the stale singleton context (only if unchanged),
 // re-authenticates, and retries once. While the controller does not answer,
@@ -577,9 +610,25 @@ func DialContext(ctx context.Context, service string) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	name := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(service)), Suffix)
+	host, port, err := serviceAddress(service)
+	if err != nil || strings.Contains(host, ":") {
+		return nil, errServiceAddress
+	}
+	name := strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(host), "."), Suffix)
 	if name == "" {
 		return nil, fmt.Errorf("fabric: empty service name")
+	}
+	// ForwardPort hosts read a decimal string. Keep synthetic :0 and
+	// portless dials on the service default, sharing one gate per name.
+	var appData []byte
+	if port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil {
+			return nil, errServiceAddress
+		}
+		if n != 0 {
+			appData = fmt.Appendf(nil, `{"dst_port":"%d"}`, n)
+		}
 	}
 	waiting := ctx
 	if _, ok := ctx.Deadline(); !ok {
@@ -592,7 +641,7 @@ func DialContext(ctx context.Context, service string) (net.Conn, error) {
 		if err := g.enter(waiting); err != nil {
 			return nil, err
 		}
-		conn, err := dialUntil(waiting, name)
+		conn, err := dialUntil(waiting, name, appData)
 		g.leave(err)
 		if !controllerFailed(err) || waiting.Err() != nil {
 			return conn, err
@@ -603,14 +652,14 @@ func DialContext(ctx context.Context, service string) (net.Conn, error) {
 // The SDK can refresh a session and retry the route after ConnectTimeout.
 // Keep the same budget across those operations and close late connections.
 // An unbuffered handoff gives exactly one side ownership of the connection.
-func dialUntil(ctx context.Context, name string) (net.Conn, error) {
+func dialUntil(ctx context.Context, name string, appData []byte) (net.Conn, error) {
 	type result struct {
 		conn net.Conn
 		err  error
 	}
 	done := make(chan result)
 	go func() {
-		conn, err := dialOnce(ctx, name)
+		conn, err := dialOnce(ctx, name, appData)
 		select {
 		case done <- result{conn, err}:
 		case <-ctx.Done():
@@ -633,12 +682,12 @@ func dialUntil(ctx context.Context, name string) (net.Conn, error) {
 	}
 }
 
-func dialOnce(ctx context.Context, name string) (net.Conn, error) {
+func dialOnce(ctx context.Context, name string, appData []byte) (net.Conn, error) {
 	ztx, err := dialSession(ctx)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := dialWithContext(ctx, ztx, name)
+	conn, err := dialWithContext(ctx, ztx, name, appData)
 	if err == nil || ctx.Err() != nil || !IsInvalidSessionErr(err) {
 		return conn, err
 	}
@@ -647,7 +696,7 @@ func dialOnce(ctx context.Context, name string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return dialWithContext(ctx, fresh, name)
+	return dialWithContext(ctx, fresh, name, appData)
 }
 
 func dialSession(ctx context.Context) (sdkzt.Context, error) {
@@ -661,11 +710,7 @@ func dialSession(ctx context.Context) (sdkzt.Context, error) {
 // DialAddr dials a "<service>.zt[:port]" address over the fabric using a
 // net.Dialer.DialContext-compatible signature.
 func DialAddr(ctx context.Context, _ string, addr string) (net.Conn, error) {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		host = addr
-	}
-	return DialContext(ctx, host)
+	return DialContext(ctx, addr)
 }
 
 // HTTPClient returns a timed-out *http.Client using the ZT-aware transport.
@@ -724,12 +769,12 @@ func HTTPTransport(base *http.Transport) *http.Transport {
 		fallback = d.DialContext
 	}
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, _, err := net.SplitHostPort(addr)
+		host, _, err := serviceAddress(addr)
 		if err != nil {
-			host = addr
+			return nil, err
 		}
 		if IsHost(host) {
-			return DialContext(ctx, host)
+			return DialContext(ctx, addr)
 		}
 		return fallback(ctx, network, addr)
 	}

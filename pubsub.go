@@ -57,14 +57,14 @@ type pubsubCustomDialer struct {
 }
 
 func (d pubsubCustomDialer) Dial(network, address string) (net.Conn, error) {
-	host, _, err := net.SplitHostPort(address)
+	host, _, err := serviceAddress(address)
 	if err != nil {
-		host = address
+		return nil, err
 	}
 	if IsHost(host) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		return d.dial(ctx, host)
+		return d.dial(ctx, address)
 	}
 	return (&net.Dialer{Timeout: 5 * time.Second}).Dial(network, address)
 }
