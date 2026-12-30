@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	sdkzt "github.com/hanzozt/sdk-golang/zt"
@@ -252,6 +253,7 @@ type fakeZTX struct {
 	authErr    error
 	dialErr    error
 	onDial     func() error
+	conn       edge.Conn
 	authCalls  atomic.Int32
 	dialCalls  atomic.Int32
 	closeCalls atomic.Int32
@@ -272,6 +274,9 @@ func (f *fakeZTX) Dial(string) (edge.Conn, error) {
 	}
 	if f.dialErr != nil {
 		return nil, f.dialErr
+	}
+	if f.conn != nil {
+		return f.conn, nil
 	}
 	return newFakeEdgeConn(), nil
 }
@@ -311,6 +316,131 @@ func TestDialUsesFlowControl(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDialDeadlineIncludesSharedLogin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ztx := &fakeZTX{}
+		var opens atomic.Int32
+		t.Cleanup(SetOpenerForTest(func() (sdkzt.Context, error) {
+			opens.Add(1)
+			time.Sleep(2 * time.Second)
+			return ztx, nil
+		}))
+
+		start := time.Now()
+		short, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			_, err := DialContext(short, "ingress")
+			result <- err
+		}()
+		synctest.Wait()
+		go func() {
+			conn, err := DialContext(t.Context(), "s3")
+			if err == nil {
+				_ = conn.Close()
+			}
+			result <- err
+		}()
+		if err := <-result; !errors.Is(err, context.DeadlineExceeded) || controllerFailed(err) || time.Since(start) != time.Second {
+			t.Fatalf("short dial returned %v after %v", err, time.Since(start))
+		}
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+		if opens.Load() != 1 || ztx.authCalls.Load() != 1 || ztx.dialCalls.Load() != 1 {
+			t.Fatalf("opens=%d auth=%d dials=%d", opens.Load(), ztx.authCalls.Load(), ztx.dialCalls.Load())
+		}
+		if got := ztx.options.Load().ConnectTimeout; got != defaultDialTimeout-2*time.Second {
+			t.Fatalf("connect budget after login = %v", got)
+		}
+	})
+}
+
+func TestResetDuringLogin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		old, fresh := &fakeZTX{}, &fakeZTX{}
+		var opens atomic.Int32
+		t.Cleanup(SetOpenerForTest(func() (sdkzt.Context, error) {
+			if opens.Add(1) == 1 {
+				time.Sleep(time.Second)
+				return old, nil
+			}
+			return fresh, nil
+		}))
+
+		start := time.Now()
+		result := make(chan error, 1)
+		go func() {
+			_, err := DialContext(t.Context(), "ingress")
+			result <- err
+		}()
+		synctest.Wait()
+		Reset()
+		if err := <-result; !errors.Is(err, context.Canceled) || time.Since(start) != 0 {
+			t.Fatalf("reset returned %v after %v", err, time.Since(start))
+		}
+		if got, err := Context(); got != fresh || err != nil {
+			t.Fatalf("new context = %p, %v", got, err)
+		}
+		time.Sleep(2 * time.Second)
+		if got, err := Context(); got != fresh || err != nil || old.closeCalls.Load() != 1 || old.authCalls.Load() != 0 || old.dialCalls.Load() != 0 {
+			t.Fatalf("late login retained or used: got %p, err=%v closes=%d dials=%d", got, err, old.closeCalls.Load(), old.dialCalls.Load())
+		}
+	})
+}
+
+type countedConn struct {
+	edge.Conn
+	closes atomic.Int32
+}
+
+func (c *countedConn) Close() error {
+	c.closes.Add(1)
+	return c.Conn.Close()
+}
+
+func TestLateDialClosesConnection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		late := &countedConn{Conn: newFakeEdgeConn()}
+		ztx := &fakeZTX{conn: late, onDial: func() error {
+			time.Sleep(2 * time.Second)
+			return nil
+		}}
+		t.Cleanup(SetOpenerForTest(func() (sdkzt.Context, error) { return ztx, nil }))
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		start := time.Now()
+		conn, err := DialContext(ctx, "ingress")
+		if conn != nil || !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != time.Second {
+			t.Fatalf("dial returned %v, %v after %v", conn, err, time.Since(start))
+		}
+		time.Sleep(2 * time.Second)
+		if n := late.closes.Load(); n != 1 {
+			t.Fatalf("late connection closed %d times", n)
+		}
+	})
+}
+
+func TestExpiredDialDoesNotReopen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		stale := &fakeZTX{onDial: func() error {
+			cancel()
+			return errors.New("invalid session")
+		}}
+		t.Cleanup(SetOpenerForTest(func() (sdkzt.Context, error) { return stale, nil }))
+		if _, err := DialContext(ctx, "ingress"); !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if stale.authCalls.Load() != 1 || stale.closeCalls.Load() != 0 {
+			t.Fatalf("sign-ins=%d closes=%d", stale.authCalls.Load(), stale.closeCalls.Load())
+		}
+	})
 }
 
 func TestIsInvalidSessionErr(t *testing.T) {

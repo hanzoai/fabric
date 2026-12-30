@@ -14,6 +14,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -293,10 +294,28 @@ func DefaultTokenSource(roots *x509.CertPool) oauth2.TokenSource {
 	return cc.TokenSource(ctx)
 }
 
+// An opening is shared across services. Closing done publishes both fields.
+type opening struct {
+	done chan struct{}
+	ztx  sdkzt.Context
+	err  error
+}
+
 var state struct {
 	sync.Mutex
-	ztx    sdkzt.Context
-	openFn func() (sdkzt.Context, error)
+	ztx     sdkzt.Context
+	pending *opening
+	openFn  func() (sdkzt.Context, error)
+}
+
+// A reset wakes all waiters. A late connection belongs to the old opener
+// and must never replace a newer identity.
+func cancelOpeningLocked() {
+	if p := state.pending; p != nil {
+		state.pending = nil
+		p.err = context.Canceled
+		close(p.done)
+	}
 }
 
 // SetOpenerForTest overrides the default context opener for unit tests and
@@ -305,12 +324,14 @@ func SetOpenerForTest(fn func() (sdkzt.Context, error)) func() {
 	state.Lock()
 	prevZtx := state.ztx
 	prevOpen := state.openFn
+	cancelOpeningLocked()
 	state.ztx = nil
 	state.openFn = fn
 	state.Unlock()
 	gates.Clear()
 	return func() {
 		state.Lock()
+		cancelOpeningLocked()
 		state.ztx = prevZtx
 		state.openFn = prevOpen
 		state.Unlock()
@@ -321,6 +342,7 @@ func SetOpenerForTest(fn func() (sdkzt.Context, error)) func() {
 // Reset closes and clears the cached process-wide fabric context, if any.
 func Reset() {
 	state.Lock()
+	cancelOpeningLocked()
 	stale := state.ztx
 	state.ztx = nil
 	state.Unlock()
@@ -359,25 +381,77 @@ func openDefaultContext() (sdkzt.Context, error) {
 // the context and is NOT cached, so pre-boot calls or transient controller
 // outages never poison the singleton.
 func Context() (sdkzt.Context, error) {
-	state.Lock()
-	defer state.Unlock()
-	if state.ztx != nil {
-		return state.ztx, nil
+	return fabricContext(context.Background())
+}
+
+func fabricContext(ctx context.Context) (sdkzt.Context, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	opener := state.openFn
+	state.Lock()
+	if ztx := state.ztx; ztx != nil {
+		state.Unlock()
+		return ztx, nil
+	}
+	p := state.pending
+	if p == nil {
+		p = &opening{done: make(chan struct{})}
+		state.pending = p
+		go p.open(state.openFn)
+	}
+	state.Unlock()
+
+	// Discovery and Authenticate use the SDK's own timeouts. A short request
+	// can leave without cancelling the other callers' shared sign-in.
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, DefaultTimeout)
+		defer cancel()
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-p.done:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return p.ztx, p.err
+	}
+}
+
+func (p *opening) open(opener func() (sdkzt.Context, error)) {
 	if opener == nil {
 		opener = openDefaultContext
 	}
 	ztx, err := opener()
-	if err != nil {
-		return nil, err
+	if err == nil {
+		select {
+		case <-p.done: // Reset during discovery.
+			ztx.Close()
+			return
+		default:
+		}
+		if authErr := ztx.Authenticate(); authErr != nil {
+			err = fmt.Errorf("authenticate fabric session: %w", authErr)
+		}
 	}
-	if err := ztx.Authenticate(); err != nil {
+	if err != nil && ztx != nil {
 		ztx.Close()
-		return nil, fmt.Errorf("authenticate fabric session: %w", err)
+		ztx = nil
 	}
-	state.ztx = ztx
-	return ztx, nil
+
+	state.Lock()
+	if state.pending != p {
+		state.Unlock()
+		if ztx != nil {
+			ztx.Close()
+		}
+		return
+	}
+	state.ztx, state.pending = ztx, nil
+	p.ztx, p.err = ztx, err
+	close(p.done)
+	state.Unlock()
 }
 
 func resetContext(failed sdkzt.Context) {
@@ -518,7 +592,7 @@ func DialContext(ctx context.Context, service string) (net.Conn, error) {
 		if err := g.enter(waiting); err != nil {
 			return nil, err
 		}
-		conn, err := dialOnce(ctx, name)
+		conn, err := dialUntil(waiting, name)
 		g.leave(err)
 		if !controllerFailed(err) || waiting.Err() != nil {
 			return conn, err
@@ -526,24 +600,62 @@ func DialContext(ctx context.Context, service string) (net.Conn, error) {
 	}
 }
 
+// The SDK can refresh a session and retry the route after ConnectTimeout.
+// Keep the same budget across those operations and close late connections.
+// An unbuffered handoff gives exactly one side ownership of the connection.
+func dialUntil(ctx context.Context, name string) (net.Conn, error) {
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	done := make(chan result)
+	go func() {
+		conn, err := dialOnce(ctx, name)
+		select {
+		case done <- result{conn, err}:
+		case <-ctx.Done():
+			if conn != nil {
+				_ = conn.Close()
+			}
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case r := <-done:
+		if err := ctx.Err(); err != nil {
+			if r.conn != nil {
+				_ = r.conn.Close()
+			}
+			return nil, err
+		}
+		return r.conn, r.err
+	}
+}
+
 func dialOnce(ctx context.Context, name string) (net.Conn, error) {
-	ztx, err := Context()
+	ztx, err := dialSession(ctx)
 	if err != nil {
-		return nil, contextError{err}
+		return nil, err
 	}
 	conn, err := dialWithContext(ctx, ztx, name)
-	if err == nil || !IsInvalidSessionErr(err) {
+	if err == nil || ctx.Err() != nil || !IsInvalidSessionErr(err) {
 		return conn, err
 	}
 	resetContext(ztx)
-	if err := ctx.Err(); err != nil {
+	fresh, err := dialSession(ctx)
+	if err != nil {
 		return nil, err
 	}
-	fresh, err := Context()
-	if err != nil {
+	return dialWithContext(ctx, fresh, name)
+}
+
+func dialSession(ctx context.Context) (sdkzt.Context, error) {
+	ztx, err := fabricContext(ctx)
+	if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 		return nil, contextError{err}
 	}
-	return dialWithContext(ctx, fresh, name)
+	return ztx, err
 }
 
 // DialAddr dials a "<service>.zt[:port]" address over the fabric using a

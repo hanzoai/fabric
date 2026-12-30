@@ -1,0 +1,11 @@
+name: Fabric
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    uses: hanzoai/ci/.github/workflows/build.yml@c4652f8c5ded6645dbbc86fa31e176856e82c55b
+    with:
+      gates: build
+      test-runners: '["linux-amd64","linux-arm64"]'
