@@ -493,7 +493,6 @@ func TestIsInvalidSessionErr(t *testing.T) {
 		"controller returned UNAUTHORIZED (401)",
 		"previous apiSession expired: session expired",
 		"not authenticated to controller",
-		"no apiSession available",
 		"session not found",
 	} {
 		if !IsInvalidSessionErr(errors.New(msg)) {
@@ -504,6 +503,7 @@ func TestIsInvalidSessionErr(t *testing.T) {
 		"connection refused",
 		"i/o timeout",
 		"service not found",
+		"failed to dial: no apiSession, authentication attempt failed: connection refused",
 	} {
 		if IsInvalidSessionErr(errors.New(msg)) {
 			t.Errorf("IsInvalidSessionErr(%q) = true, want false", msg)

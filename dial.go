@@ -485,7 +485,6 @@ func IsInvalidSessionErr(err error) bool {
 		strings.Contains(msg, "invalid api session") ||
 		strings.Contains(msg, "session expired") ||
 		strings.Contains(msg, "session not found") ||
-		strings.Contains(msg, "no apisession") ||
 		strings.Contains(msg, "not authenticated") ||
 		strings.Contains(msg, "unauthorized")
 }
