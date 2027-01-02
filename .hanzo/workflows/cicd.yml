@@ -1,11 +1,17 @@
+# Canonical CI for hanzoai/fabric — runs natively on Hanzo Factory (git.zt).
 name: Fabric
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: fabric-ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
-    uses: hanzoai/ci/.github/workflows/build.yml@c4652f8c5ded6645dbbc86fa31e176856e82c55b
+    uses: hanzoai/ci/.github/workflows/build.yml@v2
     with:
-      gates: build
-      test-runners: '["linux-amd64","linux-arm64"]'
+      gates: fmt,vet,test

@@ -1,6 +1,13 @@
 test:
-  - name: build
+  - name: fmt
     run: |
-      set -e
-      go vet -p 2 ./...
-      go test -p 2 -race -cover ./...
+      set -euo pipefail
+      unfmt="$(gofmt -l .)"
+      if [ -n "$unfmt" ]; then
+        printf 'unformatted Go files:\n%s\n' "$unfmt" >&2
+        exit 1
+      fi
+  - name: vet
+    run: go vet ./...
+  - name: test
+    run: go test -race -count=1 ./...
