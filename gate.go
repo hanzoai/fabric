@@ -123,6 +123,5 @@ func controllerFailed(err error) bool {
 	case errors.As(err, &status):
 		return status.Code() >= 500 || status.Code() == 429 || status.Code() == 401
 	}
-	// The SDK reports a failed sign-in as text only.
 	return strings.HasPrefix(err.Error(), "failed to dial: ")
 }
