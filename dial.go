@@ -485,7 +485,6 @@ func IsInvalidSessionErr(err error) bool {
 		strings.Contains(msg, "invalid api session") ||
 		strings.Contains(msg, "session expired") ||
 		strings.Contains(msg, "session not found") ||
-		strings.Contains(msg, "no apisession") ||
 		strings.Contains(msg, "not authenticated") ||
 		strings.Contains(msg, "unauthorized")
 }
@@ -520,9 +519,8 @@ func Open(base string, src oauth2.TokenSource, roots *x509.CertPool) (sdkzt.Cont
 	// controller advertises edge-oidc (zt >= 1.7), keep OIDC mode enabled so
 	// service sessions are stateless signed JWTs (z_leg=false).
 	ctrl.SetUseOidc(ctrl.API.ControllerSupportsOidc())
-	// Enforce strict PQ TLS 1.3 on the controller transport after initial
-	// version discovery completes (avoiding data races with NewContext's async
-	// version probe) and drop any pre-existing idle connections.
+	// Enforce strict PQ TLS 1.3 on the controller transport after version
+	// discovery, and drop any pre-existing idle connections.
 	if ctrl.TlsAwareTransport != nil {
 		var tlsCfg *tls.Config
 		if prev := ctrl.TlsAwareTransport.GetTlsClientConfig(); prev != nil {
@@ -568,6 +566,7 @@ func dialWithContext(ctx context.Context, ztx sdkzt.Context, name string, appDat
 	// Each dial has its own flow control.
 	flowControl := true
 	return ztx.DialWithOptions(name, &sdkzt.DialOptions{
+		Context:        ctx,
 		ConnectTimeout: timeout,
 		SdkFlowControl: &flowControl,
 		AppData:        appData,
@@ -641,44 +640,11 @@ func DialContext(ctx context.Context, service string) (net.Conn, error) {
 		if err := g.enter(waiting); err != nil {
 			return nil, err
 		}
-		conn, err := dialUntil(waiting, name, appData)
+		conn, err := dialOnce(waiting, name, appData)
 		g.leave(err)
 		if !controllerFailed(err) || waiting.Err() != nil {
 			return conn, err
 		}
-	}
-}
-
-// The SDK can refresh a session and retry the route after ConnectTimeout.
-// Keep the same budget across those operations and close late connections.
-// An unbuffered handoff gives exactly one side ownership of the connection.
-func dialUntil(ctx context.Context, name string, appData []byte) (net.Conn, error) {
-	type result struct {
-		conn net.Conn
-		err  error
-	}
-	done := make(chan result)
-	go func() {
-		conn, err := dialOnce(ctx, name, appData)
-		select {
-		case done <- result{conn, err}:
-		case <-ctx.Done():
-			if conn != nil {
-				_ = conn.Close()
-			}
-		}
-	}()
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case r := <-done:
-		if err := ctx.Err(); err != nil {
-			if r.conn != nil {
-				_ = r.conn.Close()
-			}
-			return nil, err
-		}
-		return r.conn, r.err
 	}
 }
 

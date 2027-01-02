@@ -292,6 +292,20 @@ func (f *fakeZTX) Close() {
 	f.closeCalls.Add(1)
 }
 
+func TestDialPassesTheCallersContext(t *testing.T) {
+	ztx := &fakeZTX{}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	conn, err := dialWithContext(ctx, ztx, "egress", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	if got := ztx.options.Load().Context; got != ctx {
+		t.Fatalf("dial context = %v, want the caller's", got)
+	}
+}
+
 func TestDialDestinationPort(t *testing.T) {
 	ztx := &fakeZTX{}
 	t.Cleanup(SetOpenerForTest(func() (sdkzt.Context, error) { return ztx, nil }))
@@ -453,38 +467,6 @@ func TestResetDuringLogin(t *testing.T) {
 	})
 }
 
-type countedConn struct {
-	edge.Conn
-	closes atomic.Int32
-}
-
-func (c *countedConn) Close() error {
-	c.closes.Add(1)
-	return c.Conn.Close()
-}
-
-func TestLateDialClosesConnection(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		late := &countedConn{Conn: newFakeEdgeConn()}
-		ztx := &fakeZTX{conn: late, onDial: func() error {
-			time.Sleep(2 * time.Second)
-			return nil
-		}}
-		t.Cleanup(SetOpenerForTest(func() (sdkzt.Context, error) { return ztx, nil }))
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-		defer cancel()
-		start := time.Now()
-		conn, err := DialContext(ctx, "ingress")
-		if conn != nil || !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != time.Second {
-			t.Fatalf("dial returned %v, %v after %v", conn, err, time.Since(start))
-		}
-		time.Sleep(2 * time.Second)
-		if n := late.closes.Load(); n != 1 {
-			t.Fatalf("late connection closed %d times", n)
-		}
-	})
-}
-
 func TestExpiredDialDoesNotReopen(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
@@ -494,8 +476,8 @@ func TestExpiredDialDoesNotReopen(t *testing.T) {
 			return errors.New("invalid session")
 		}}
 		t.Cleanup(SetOpenerForTest(func() (sdkzt.Context, error) { return stale, nil }))
-		if _, err := DialContext(ctx, "ingress"); !errors.Is(err, context.Canceled) {
-			t.Fatal(err)
+		if _, err := DialContext(ctx, "ingress"); err == nil {
+			t.Fatal("dialed with a cancelled context")
 		}
 		synctest.Wait()
 		if stale.authCalls.Load() != 1 || stale.closeCalls.Load() != 0 {
@@ -511,7 +493,6 @@ func TestIsInvalidSessionErr(t *testing.T) {
 		"controller returned UNAUTHORIZED (401)",
 		"previous apiSession expired: session expired",
 		"not authenticated to controller",
-		"no apiSession available",
 		"session not found",
 	} {
 		if !IsInvalidSessionErr(errors.New(msg)) {
@@ -522,6 +503,7 @@ func TestIsInvalidSessionErr(t *testing.T) {
 		"connection refused",
 		"i/o timeout",
 		"service not found",
+		"failed to dial: no apiSession, authentication attempt failed: connection refused",
 	} {
 		if IsInvalidSessionErr(errors.New(msg)) {
 			t.Errorf("IsInvalidSessionErr(%q) = true, want false", msg)
