@@ -568,6 +568,7 @@ func dialWithContext(ctx context.Context, ztx sdkzt.Context, name string, appDat
 	// Each dial has its own flow control.
 	flowControl := true
 	return ztx.DialWithOptions(name, &sdkzt.DialOptions{
+		Context:        ctx,
 		ConnectTimeout: timeout,
 		SdkFlowControl: &flowControl,
 		AppData:        appData,
@@ -641,44 +642,11 @@ func DialContext(ctx context.Context, service string) (net.Conn, error) {
 		if err := g.enter(waiting); err != nil {
 			return nil, err
 		}
-		conn, err := dialUntil(waiting, name, appData)
+		conn, err := dialOnce(waiting, name, appData)
 		g.leave(err)
 		if !controllerFailed(err) || waiting.Err() != nil {
 			return conn, err
 		}
-	}
-}
-
-// The SDK can refresh a session and retry the route after ConnectTimeout.
-// Keep the same budget across those operations and close late connections.
-// An unbuffered handoff gives exactly one side ownership of the connection.
-func dialUntil(ctx context.Context, name string, appData []byte) (net.Conn, error) {
-	type result struct {
-		conn net.Conn
-		err  error
-	}
-	done := make(chan result)
-	go func() {
-		conn, err := dialOnce(ctx, name, appData)
-		select {
-		case done <- result{conn, err}:
-		case <-ctx.Done():
-			if conn != nil {
-				_ = conn.Close()
-			}
-		}
-	}()
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case r := <-done:
-		if err := ctx.Err(); err != nil {
-			if r.conn != nil {
-				_ = r.conn.Close()
-			}
-			return nil, err
-		}
-		return r.conn, r.err
 	}
 }
 
