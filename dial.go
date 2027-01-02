@@ -519,9 +519,8 @@ func Open(base string, src oauth2.TokenSource, roots *x509.CertPool) (sdkzt.Cont
 	// controller advertises edge-oidc (zt >= 1.7), keep OIDC mode enabled so
 	// service sessions are stateless signed JWTs (z_leg=false).
 	ctrl.SetUseOidc(ctrl.API.ControllerSupportsOidc())
-	// Enforce strict PQ TLS 1.3 on the controller transport after initial
-	// version discovery completes (avoiding data races with NewContext's async
-	// version probe) and drop any pre-existing idle connections.
+	// Enforce strict PQ TLS 1.3 on the controller transport after version
+	// discovery, and drop any pre-existing idle connections.
 	if ctrl.TlsAwareTransport != nil {
 		var tlsCfg *tls.Config
 		if prev := ctrl.TlsAwareTransport.GetTlsClientConfig(); prev != nil {
